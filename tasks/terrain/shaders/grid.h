@@ -1,0 +1,6 @@
+#ifndef TERRAIN_GRID_H
+#define TERRAIN_GRID_H
+#define TERRAIN_CELLS 256
+#define TERRAIN_HEIGHT_SIZE 1024
+#define TERRAIN_WIDTH 128.0f
+#endif
