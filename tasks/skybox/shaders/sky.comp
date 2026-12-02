@@ -1,0 +1,20 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "cube.glsl"
+#include "bake.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform samplerCube clouds;
+layout(binding = 1, rgba16f) uniform writeonly image2DArray skyFaces;
+
+void main() {
+    ivec3 pixel = ivec3(gl_GlobalInvocationID);
+    vec3 ray = cubeDirection(pixel, imageSize(skyFaces).x);
+    float t = clamp(ray.y * 0.5 + 0.5, 0.0, 1.0);
+    vec3 clearSky = mix(vec3(0.70, 1.22, 1.88), vec3(0.025, 0.14, 0.46), t);
+    float theta = acos(clamp(dot(ray, sky.sun.xyz), -1.0, 1.0));
+    clearSky += sky.sun.w * sky.sunColor.rgb * (exp(-theta * theta * 9000.0) + exp(-theta * 42.0));
+
+    vec4 cloud = textureLod(clouds, ray, 0.0);
+    imageStore(skyFaces, pixel, vec4(cloud.rgb + cloud.a * clearSky, cloud.a));
+}

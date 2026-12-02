@@ -1,0 +1,61 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "cube.glsl"
+#include "bake.glsl"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0) uniform sampler3D noiseVolume;
+layout(binding = 1, rgba16f) uniform writeonly image2DArray cloudFaces;
+
+float extinction(vec3 p) {
+    float h = (p.y - sky.bottom) / (sky.top - sky.bottom);
+    float profile = smoothstep(0.0, 0.18, h) * (1.0 - smoothstep(0.60, 1.0, h));
+    vec3 uvw = p / sky.scale + vec3(0.27, 0.43, 0.61);
+    float body = textureLod(noiseVolume, uvw, 0.0).r;
+    float detail = textureLod(noiseVolume, 4.7 * uvw + vec3(0.7, 0.3, 0.2), 0.0).r;
+    float noise = body + 0.30 * (detail - 0.5);
+    float threshold = mix(1.0, 0.22, sky.coverage);
+    return max(noise - threshold, 0.0) * profile * sky.density * 0.055;
+}
+
+float sunTransmittance(vec3 p) {
+    float travel = (sky.top - p.y) / sky.sun.y;
+    float ds = travel / float(sky.shadowSteps);
+    float opticalDepth = 0.0;
+    for (int i = 0; i < sky.shadowSteps; ++i)
+        opticalDepth += extinction(p + sky.sun.xyz * ((float(i) + 0.5) * ds)) * ds;
+    return exp(-opticalDepth);
+}
+
+vec4 march(vec3 ray) {
+    // At very shallow angles the visible atmosphere ends before the cloud deck.
+    const float farDistance = 32000.0;
+    if (ray.y <= sky.bottom / farDistance || sky.coverage == 0.0 || sky.density == 0.0)
+        return vec4(0, 0, 0, 1);
+    float entry = sky.bottom / ray.y;
+    float exitDistance = min(sky.top / ray.y, farDistance);
+    float ds = (exitDistance - entry) / float(sky.viewSteps);
+    vec3 scattered = vec3(0);
+    float transmittance = 1.0;
+    float alignment = max(dot(ray, sky.sun.xyz), 0.0);
+    float phase = 0.53 + 0.65 * pow(alignment, 8.0);
+    for (int i = 0; i < sky.viewSteps; ++i) {
+        float distance = entry + (float(i) + 0.5) * ds;
+        vec3 p = ray * distance;
+        float sigma = extinction(p) * (1.0 - smoothstep(0.5 * farDistance, farDistance, distance));
+        if (sigma <= 0.0) continue;
+        float segmentT = exp(-sigma * ds);
+        float h = (p.y - sky.bottom) / (sky.top - sky.bottom);
+        vec3 ambient = mix(vec3(0.30, 0.38, 0.50), vec3(0.66, 0.76, 0.89), h);
+        vec3 incident = ambient + sky.sunColor.rgb * sky.sun.w * phase * sunTransmittance(p);
+        scattered += transmittance * (1.0 - segmentT) * incident;
+        transmittance *= segmentT;
+        if (transmittance < 0.002) break;
+    }
+    return vec4(scattered, transmittance);
+}
+
+void main() {
+    ivec3 pixel = ivec3(gl_GlobalInvocationID);
+    imageStore(cloudFaces, pixel, march(cubeDirection(pixel, imageSize(cloudFaces).x)));
+}
