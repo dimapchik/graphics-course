@@ -10,6 +10,7 @@ layout(push_constant) uniform Parameters
 {
     uint useTonemapping;
     uint encodeSrgb;
+    float compensation;
 } params;
 
 vec3 linearToSrgb(vec3 color)
@@ -24,7 +25,7 @@ void main()
     vec3 color = texelFetch(hdrImage, ivec2(gl_FragCoord.xy), 0).rgb;
     if (params.useTonemapping != 0u)
     {
-        color *= exp2(metering.logExposure);
+        color *= exp2(metering.logExposure + params.compensation);
         // Compress highlights with one scale for all three channels.
         color /= 1.0 + max(max(color.r, color.g), color.b);
     }

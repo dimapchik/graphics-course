@@ -9,13 +9,14 @@ layout(local_size_x = 1) in;
 layout(push_constant) uniform Parameters
 {
     float adaptation;
+    float percentile;
 } params;
 
 void main()
 {
     uvec2 size = uvec2(textureSize(hdrImage, 0));
     uint pixelCount = size.x * size.y;
-    uint rank = pixelCount - pixelCount / 5u;
+    uint rank = clamp(uint(ceil(float(pixelCount) * params.percentile)), 1u, pixelCount);
     uint cumulative = 0u;
 
     vec2 range = logRange();
@@ -33,7 +34,7 @@ void main()
         cumulative += count;
     }
 
-    // Meter at the 80th percentile to keep small bright highlights from driving the exposure.
+    // Meter below the brightest highlights so they do not drive the exposure.
     float target = clamp(log2(0.45) - percentile, -8.0, 8.0);
     if (params.adaptation < 1.0)
         target = mix(metering.logExposure, target, params.adaptation);

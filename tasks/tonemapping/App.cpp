@@ -1,366 +1,198 @@
 #include "App.hpp"
 
-#include <etna/Assert.hpp>
 #include <etna/Etna.hpp>
 #include <etna/GlobalContext.hpp>
-#include <etna/PipelineManager.hpp>
 #include <etna/Profiling.hpp>
-#include <etna/RenderTargetStates.hpp>
-
 #include <GLFW/glfw3.h>
+#include <imgui.h>
 
-#include <cmath>
-#include <cstdint>
-#include <limits>
-#include <string>
-#include <vector>
-
-#include "shaders/metering_config.h"
-
-
-namespace
-{
-constexpr vk::Format HDR_FORMAT = vk::Format::eB10G11R11UfloatPack32;
-constexpr const char* SCENE_PROGRAM = "tonemapping_scene";
-constexpr const char* TONEMAP_PROGRAM = "tonemapping_post";
-constexpr const char* RANGE_PROGRAM = "tonemapping_range";
-constexpr const char* HISTOGRAM_PROGRAM = "tonemapping_histogram";
-constexpr const char* EXPOSURE_PROGRAM = "tonemapping_exposure";
-
-// The std430 storage buffer holds a float exposure, two uint extrema and the histogram.
-constexpr vk::DeviceSize MINIMUM_OFFSET = sizeof(float);
-constexpr vk::DeviceSize MAXIMUM_OFFSET = MINIMUM_OFFSET + sizeof(uint32_t);
-constexpr vk::DeviceSize METERING_SIZE = MAXIMUM_OFFSET + (1 + HISTOGRAM_BINS) * sizeof(uint32_t);
-
-etna::GraphicsPipeline fullscreen_pipeline(const char* program, vk::Format format)
-{
-  etna::GraphicsPipeline::CreateInfo info;
-  info.depthConfig.depthTestEnable = vk::False;
-  info.depthConfig.depthWriteEnable = vk::False;
-  info.fragmentShaderOutput.colorAttachmentFormats = {format};
-  return etna::get_context().getPipelineManager().createGraphicsPipeline(program, info);
-}
-
-bool is_srgb(vk::Format format)
-{
-  return format == vk::Format::eB8G8R8A8Srgb || format == vk::Format::eR8G8B8A8Srgb ||
-    format == vk::Format::eA8B8G8R8SrgbPack32 || format == vk::Format::eR8G8B8Srgb ||
-    format == vk::Format::eB8G8R8Srgb;
-}
-
-glm::uvec2 drawable_size(GLFWwindow* window)
-{
-  if (glfwGetWindowAttrib(window, GLFW_ICONIFIED) == GLFW_TRUE)
-    return {};
-
-  glm::ivec2 size{};
-  glfwGetFramebufferSize(window, &size.x, &size.y);
-  return glm::uvec2{size};
-}
-} // namespace
-
+#include <algorithm>
 
 App::App()
 {
-  const auto glfwExtensions = windowing.getRequiredVulkanInstanceExtensions();
-  const std::vector<const char*> instanceExtensions{glfwExtensions.begin(), glfwExtensions.end()};
-  const std::vector<const char*> deviceExtensions{VK_KHR_SWAPCHAIN_EXTENSION_NAME};
-
+  const auto extensions = windowing.getRequiredVulkanInstanceExtensions();
+  const std::array deviceExtensions{VK_KHR_SWAPCHAIN_EXTENSION_NAME};
   etna::initialize(etna::InitParams{
-    .applicationName = "Tone mapping",
-    .applicationVersion = VK_MAKE_VERSION(0, 1, 0),
-    .instanceExtensions = instanceExtensions,
+    .applicationName = "Landscape tone mapping",
+    .applicationVersion = VK_MAKE_VERSION(1, 0, 0),
+    .instanceExtensions = extensions,
     .deviceExtensions = deviceExtensions,
-    // The HDR image and exposure history are reused by each frame.
-    .numFramesInFlight = 1,
-  });
-
+    .numFramesInFlight = 1});
   auto& ctx = etna::get_context();
-  constexpr auto REQUIRED_HDR_FEATURES =
-    vk::FormatFeatureFlagBits::eColorAttachment | vk::FormatFeatureFlagBits::eSampledImage;
-  const auto hdrFeatures =
-    ctx.getPhysicalDevice().getFormatProperties(HDR_FORMAT).optimalTilingFeatures;
-  ETNA_VERIFYF(
-    (hdrFeatures & REQUIRED_HDR_FEATURES) == REQUIRED_HDR_FEATURES,
-    "The device does not support B10G11R11_UFLOAT_PACK32 as a sampled color attachment.");
+  window =
+    windowing.createWindow(OsWindow::CreateInfo{.resolution = {1280, 720}, .resizeable = true});
+  glfwSetWindowTitle(window->native(), "Landscape tone mapping");
+  commands = ctx.createPerFrameCmdMgr();
+  swapchain = ctx.createWindow({.surface = window->createVkSurface(ctx.getInstance())});
+  toneMapping = std::make_unique<ToneMapping>();
+  island = std::make_unique<Island>();
+  sky = std::make_unique<Sky>();
+  camera.zNear = 0.1f;
+  camera.zFar = 3000.0f;
+  camera.lookAt({63.0f, 39.0f, 76.0f}, {0, 20, 0}, {0, 1, 0});
+}
 
-  commandManager = ctx.createPerFrameCmdMgr();
-  osWindow = windowing.createWindow(OsWindow::CreateInfo{.resolution = resolution});
-  vkWindow = ctx.createWindow(etna::Window::CreateInfo{
-    .surface = osWindow->createVkSurface(ctx.getInstance()),
-  });
-
-  etna::create_program(
-    SCENE_PROGRAM,
-    {TONEMAPPING_SHADERS_ROOT "fullscreen.vert.spv", TONEMAPPING_SHADERS_ROOT "scene.frag.spv"});
-  etna::create_program(
-    TONEMAP_PROGRAM,
-    {TONEMAPPING_SHADERS_ROOT "fullscreen.vert.spv", TONEMAPPING_SHADERS_ROOT "tonemap.frag.spv"});
-  etna::create_program(RANGE_PROGRAM, {TONEMAPPING_SHADERS_ROOT "luminance_range.comp.spv"});
-  etna::create_program(HISTOGRAM_PROGRAM, {TONEMAPPING_SHADERS_ROOT "histogram.comp.spv"});
-  etna::create_program(EXPOSURE_PROGRAM, {TONEMAPPING_SHADERS_ROOT "exposure.comp.spv"});
-
-  auto& pipelineManager = ctx.getPipelineManager();
-  scenePipeline = fullscreen_pipeline(SCENE_PROGRAM, HDR_FORMAT);
-  rangePipeline = pipelineManager.createComputePipeline(RANGE_PROGRAM, {});
-  histogramPipeline = pipelineManager.createComputePipeline(HISTOGRAM_PROGRAM, {});
-  exposurePipeline = pipelineManager.createComputePipeline(EXPOSURE_PROGRAM, {});
-
-  hdrSampler = etna::Sampler(etna::Sampler::CreateInfo{
-    .filter = vk::Filter::eNearest,
-    .mipmapMode = vk::SamplerMipmapMode::eNearest,
-    .name = "hdr_sampler",
-  });
-  metering = ctx.createBuffer(etna::Buffer::CreateInfo{
-    .size = METERING_SIZE,
-    .bufferUsage = vk::BufferUsageFlagBits::eStorageBuffer | vk::BufferUsageFlagBits::eTransferDst,
-    .name = "exposure_and_histogram",
-  });
-
-  updateTitle();
+void App::releaseGui()
+{
+  if (gui)
+  {
+    // The course renderer shuts down its backends; the ImGui context is owned separately.
+    auto* context = ImGui::GetCurrentContext();
+    gui.reset();
+    ImGui::DestroyContext(context);
+  }
 }
 
 App::~App()
 {
   ETNA_CHECK_VK_RESULT(etna::get_context().getDevice().waitIdle());
+  releaseGui();
 }
 
-void App::recreateSwapchain(glm::uvec2 requested_resolution)
+void App::resize(glm::uvec2 size)
 {
-  auto& ctx = etna::get_context();
-  ETNA_CHECK_VK_RESULT(ctx.getDevice().waitIdle());
-
-  auto [width, height] = vkWindow->recreateSwapchain(etna::Window::DesiredProperties{
-    .resolution = {requested_resolution.x, requested_resolution.y},
-    .vsync = true,
-    .autoGamma = false, // Prefer an sRGB attachment for hardware encoding.
-    .numFramesInFlight = static_cast<uint32_t>(commandManager->getCmdBufferCount()),
-  });
-  resolution = {width, height};
-
-  const auto format = vkWindow->getCurrentFormat();
-  const bool unorm = format == vk::Format::eB8G8R8A8Unorm || format == vk::Format::eR8G8B8A8Unorm ||
-    format == vk::Format::eA8B8G8R8UnormPack32 || format == vk::Format::eR8G8B8Unorm ||
-    format == vk::Format::eB8G8R8Unorm;
-  ETNA_VERIFYF(
-    is_srgb(format) || unorm,
-    "Tone mapping requires an 8-bit RGB swapchain, but Etna selected {}.",
-    vk::to_string(format));
-
-  hdrImage = ctx.createImage(etna::Image::CreateInfo{
-    .extent = vk::Extent3D{width, height, 1},
-    .name = "hdr_scene",
-    .format = HDR_FORMAT,
-    .imageUsage = vk::ImageUsageFlagBits::eColorAttachment | vk::ImageUsageFlagBits::eSampled,
-  });
-  tonemapPipeline = fullscreen_pipeline(TONEMAP_PROGRAM, format);
+  ETNA_CHECK_VK_RESULT(etna::get_context().getDevice().waitIdle());
+  extent = swapchain->recreateSwapchain(
+    {.resolution = {size.x, size.y},
+     .vsync = true,
+     .autoGamma = false, // Prefer an sRGB attachment for hardware encoding.
+     .numFramesInFlight = static_cast<uint32_t>(commands->getCmdBufferCount())});
+  const auto format = swapchain->getCurrentFormat();
+  toneMapping->resize(extent, format);
+  island->resize(extent, ToneMapping::HDR_FORMAT);
+  if (format != guiFormat)
+  {
+    releaseGui();
+    gui = std::make_unique<ImGuiRenderer>(format);
+    ImGuiRenderer::enableImGuiForWindow(window->native());
+    ImGui::GetIO().IniFilename = nullptr;
+    guiFormat = format;
+  }
+  framebufferSize = size;
+  needsResize = false;
 }
 
-void App::updateTitle()
+void App::updateCamera(float dt)
 {
-  std::string title = useTonemapping ? "Tone mapping on" : "Direct output (clipping)";
-  title += useSharedMemory ? " | shared memory" : " | global atomics";
-  glfwSetWindowTitle(osWindow->native(), title.c_str());
+  auto& io = ImGui::GetIO();
+  if (glfwGetWindowAttrib(window->native(), GLFW_FOCUSED) != GLFW_TRUE)
+    window->captureMouse = false;
+  else if (
+    window->mouse[MouseButton::mbRight] == ButtonState::Rising &&
+    (window->captureMouse || !io.WantCaptureMouse))
+    window->captureMouse = !window->captureMouse;
+  if (window->captureMouse)
+  {
+    io.ConfigFlags |= ImGuiConfigFlags_NoMouse;
+    const auto delta = window->mouse.capturedPosDelta;
+    camera.rotate(-0.1f * delta.y, -0.1f * delta.x);
+  }
+  else
+    io.ConfigFlags &= ~ImGuiConfigFlags_NoMouse;
+
+  if (io.WantCaptureKeyboard || glfwGetWindowAttrib(window->native(), GLFW_FOCUSED) != GLFW_TRUE)
+    return;
+  const auto down = [this](KeyboardKey key) {
+    return static_cast<float>(is_held_down(window->keyboard[key]));
+  };
+  auto direction = camera.forward() * (down(KeyboardKey::kW) - down(KeyboardKey::kS)) +
+    camera.right() * (down(KeyboardKey::kD) - down(KeyboardKey::kA));
+  direction.y += down(KeyboardKey::kR) - down(KeyboardKey::kF);
+  if (glm::dot(direction, direction) > 0.0001f)
+    camera.move(
+      glm::normalize(direction) * dt *
+      (is_held_down(window->keyboard[KeyboardKey::kLeftShift]) ? 48.0f : 12.0f));
 }
 
 void App::run()
 {
-  double previousTime = windowing.getTime();
-  while (!osWindow->isBeingClosed())
+  double previous = windowing.getTime();
+  while (!window->isBeingClosed())
   {
     windowing.poll();
-    const auto& kb = osWindow->keyboard;
-    if (osWindow->isBeingClosed() || kb[KeyboardKey::kEscape] == ButtonState::Rising)
+    if (window->isBeingClosed() || window->keyboard[KeyboardKey::kEscape] == ButtonState::Rising)
       break;
-
-    const auto framebufferSize = drawable_size(osWindow->native());
-    if (framebufferSize.x == 0 || framebufferSize.y == 0)
+    glm::ivec2 size{};
+    glfwGetFramebufferSize(window->native(), &size.x, &size.y);
+    if (
+      size.x == 0 || size.y == 0 ||
+      glfwGetWindowAttrib(window->native(), GLFW_ICONIFIED) == GLFW_TRUE)
     {
       glfwWaitEventsTimeout(0.1);
-      previousTime = windowing.getTime();
+      previous = windowing.getTime();
       continue;
     }
-    if (!hdrImage.get())
-      recreateSwapchain(framebufferSize);
-
+    if (needsResize || glm::uvec2(size) != framebufferSize)
+      resize(glm::uvec2(size));
     const double now = windowing.getTime();
-    const float dt = static_cast<float>(now - previousTime);
-    previousTime = now;
-
-    cameraYaw += dt *
-      (static_cast<float>(is_held_down(kb[KeyboardKey::kRight])) -
-       static_cast<float>(is_held_down(kb[KeyboardKey::kLeft])));
-    if (kb[KeyboardKey::kL] == ButtonState::Rising)
-      localLightOn = !localLightOn;
-    if (kb[KeyboardKey::kT] == ButtonState::Rising)
-    {
-      useTonemapping = !useTonemapping;
-      updateTitle();
-    }
-    if (kb[KeyboardKey::kM] == ButtonState::Rising)
-    {
-      useSharedMemory = !useSharedMemory;
-      updateTitle();
-    }
-
+    gui->nextFrame();
+    ImGui::NewFrame();
+    const float dt = static_cast<float>(now - previous);
+    drawGui();
+    updateCamera(std::min(dt, 0.1f));
+    previous = now;
+    ImGui::Render();
     drawFrame(dt);
     FrameMark;
   }
 }
 
-void App::bindMetering(
-  vk::CommandBuffer cmd_buf,
-  vk::PipelineBindPoint bind_point,
-  const etna::PipelineBase& pipeline,
-  const char* program) const
+void App::drawGui()
 {
-  auto shader = etna::get_shader_program(program);
-  auto set = etna::create_descriptor_set(
-    shader.getDescriptorLayoutId(0),
-    cmd_buf,
-    {etna::Binding{
-       0, hdrImage.genBinding(hdrSampler.get(), vk::ImageLayout::eShaderReadOnlyOptimal)},
-     etna::Binding{1, metering.genBinding()}},
-    BarrierBehavior::eSuppressBarriers);
-
-  cmd_buf.bindPipeline(bind_point, pipeline.getVkPipeline());
-  cmd_buf.bindDescriptorSets(bind_point, pipeline.getVkPipelineLayout(), 0, {set.getVkSet()}, {});
-}
-
-void App::measureExposure(vk::CommandBuffer cmd_buf, float dt)
-{
-  etna::set_state(
-    cmd_buf,
-    hdrImage.get(),
-    vk::PipelineStageFlagBits2::eComputeShader | vk::PipelineStageFlagBits2::eFragmentShader,
-    vk::AccessFlagBits2::eShaderSampledRead,
-    vk::ImageLayout::eShaderReadOnlyOptimal,
-    vk::ImageAspectFlagBits::eColor);
-  etna::set_state(
-    cmd_buf,
-    metering.get(),
-    vk::PipelineStageFlagBits2::eTransfer,
-    vk::AccessFlagBits2::eTransferWrite);
-  etna::flush_barriers(cmd_buf);
-  // Reset this frame's extrema and bins while keeping the previous exposure.
-  cmd_buf.fillBuffer(
-    metering.get(), MINIMUM_OFFSET, sizeof(uint32_t), std::numeric_limits<uint32_t>::max());
-  cmd_buf.fillBuffer(metering.get(), MAXIMUM_OFFSET, vk::WholeSize, 0);
-
-  const auto prepareCompute = [&]() {
-    etna::set_state(
-      cmd_buf,
-      metering.get(),
-      vk::PipelineStageFlagBits2::eComputeShader,
-      vk::AccessFlagBits2::eShaderStorageRead | vk::AccessFlagBits2::eShaderStorageWrite,
-      ForceSetState::eTrue);
-    etna::flush_barriers(cmd_buf);
-  };
-  const auto dispatchTiles = [&](const etna::ComputePipeline& pipeline, const char* program) {
-    prepareCompute();
-    bindMetering(cmd_buf, vk::PipelineBindPoint::eCompute, pipeline, program);
-    const uint32_t shared = useSharedMemory ? 1u : 0u;
-    cmd_buf.pushConstants(
-      pipeline.getVkPipelineLayout(),
-      vk::ShaderStageFlagBits::eCompute,
-      0,
-      sizeof(shared),
-      &shared);
-    cmd_buf.dispatch(
-      (resolution.x + METERING_TILE_WIDTH - 1) / METERING_TILE_WIDTH,
-      (resolution.y + METERING_TILE_HEIGHT - 1) / METERING_TILE_HEIGHT,
-      1);
-  };
-
+  if (!ImGui::GetIO().WantCaptureKeyboard)
   {
-    ETNA_PROFILE_GPU(cmd_buf, luminanceRange);
-    dispatchTiles(rangePipeline, RANGE_PROGRAM);
-  }
-  {
-    ETNA_PROFILE_GPU(cmd_buf, luminanceHistogram);
-    dispatchTiles(histogramPipeline, HISTOGRAM_PROGRAM);
+    if (window->keyboard[KeyboardKey::kT] == ButtonState::Rising)
+      toneMapping->toggle();
+    if (window->keyboard[KeyboardKey::kM] == ButtonState::Rising)
+      toneMapping->toggleSharedMemory();
   }
 
-  prepareCompute();
-  bindMetering(cmd_buf, vk::PipelineBindPoint::eCompute, exposurePipeline, EXPOSURE_PROGRAM);
-  const float adaptation = exposureReady ? 1.0f - std::exp(-dt / 0.6f) : 1.0f;
-  cmd_buf.pushConstants(
-    exposurePipeline.getVkPipelineLayout(),
-    vk::ShaderStageFlagBits::eCompute,
-    0,
-    sizeof(adaptation),
-    &adaptation);
-  cmd_buf.dispatch(1, 1, 1);
-  exposureReady = true;
-
-  etna::set_state(
-    cmd_buf,
-    metering.get(),
-    vk::PipelineStageFlagBits2::eFragmentShader | vk::PipelineStageFlagBits2::eComputeShader,
-    vk::AccessFlagBits2::eShaderStorageRead);
+  ImGui::SetNextWindowPos({12, 12}, ImGuiCond_FirstUseEver);
+  if (ImGui::Begin("Landscape", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+  {
+    ImGui::PushItemWidth(125.0f);
+    if (ImGui::CollapsingHeader("Tone mapping settings", ImGuiTreeNodeFlags_DefaultOpen))
+      toneMapping->drawGui();
+    if (ImGui::CollapsingHeader("Terrain"))
+      island->drawGui();
+    if (ImGui::CollapsingHeader("Skybox"))
+      sky->drawGui();
+    ImGui::PopItemWidth();
+    ImGui::Separator();
+    ImGui::TextUnformatted("RMB: mouse look | WASD: fly\nR/F: rise/descend | Shift: faster");
+  }
+  ImGui::End();
 }
 
 void App::drawFrame(float dt)
 {
-  auto cmd = commandManager->acquireNext();
+  auto cmd = commands->acquireNext();
   etna::begin_frame();
-  auto nextImage = vkWindow->acquireNext();
-
-  if (nextImage)
+  auto frame = swapchain->acquireNext();
+  if (frame)
   {
-    auto [backbuffer, view, available, ready] = *nextImage;
-    const vk::Rect2D area{{0, 0}, {resolution.x, resolution.y}};
-
+    auto [image, view, available, ready] = *frame;
     ETNA_CHECK_VK_RESULT(cmd.begin(vk::CommandBufferBeginInfo{}));
-    {
-      etna::RenderTargetState targets(
-        cmd,
-        area,
-        {{.image = hdrImage.get(),
-          .view = hdrImage.getView({}),
-          .loadOp = vk::AttachmentLoadOp::eDontCare}},
-        {});
-      const float sceneParams[] = {
-        static_cast<float>(resolution.x),
-        static_cast<float>(resolution.y),
-        cameraYaw,
-        localLightOn ? 1.0f : 0.0f,
-      };
-      cmd.bindPipeline(vk::PipelineBindPoint::eGraphics, scenePipeline.getVkPipeline());
-      cmd.pushConstants(
-        scenePipeline.getVkPipelineLayout(),
-        vk::ShaderStageFlagBits::eFragment,
-        0,
-        sizeof(sceneParams),
-        sceneParams);
-      cmd.draw(3, 1, 0, 0);
-    }
+    sky->bakeIfNeeded(cmd);
+    const auto& hdr = toneMapping->target();
+    island->render(cmd, hdr.get(), hdr.getView({}), camera, *sky);
+    toneMapping->draw(cmd, image, view, dt);
 
-    measureExposure(cmd, dt);
-
-    {
-      etna::RenderTargetState targets(
-        cmd,
-        area,
-        {{.image = backbuffer, .view = view, .loadOp = vk::AttachmentLoadOp::eDontCare}},
-        {});
-      bindMetering(cmd, vk::PipelineBindPoint::eGraphics, tonemapPipeline, TONEMAP_PROGRAM);
-      const uint32_t postParams[] = {
-        useTonemapping ? 1u : 0u,
-        is_srgb(vkWindow->getCurrentFormat()) ? 0u : 1u,
-      };
-      cmd.pushConstants(
-        tonemapPipeline.getVkPipelineLayout(),
-        vk::ShaderStageFlagBits::eFragment,
-        0,
-        sizeof(postParams),
-        postParams);
-      cmd.draw(3, 1, 0, 0);
-    }
-
+    // The GUI pass loads the LDR color produced by tone mapping.
+    const vk::MemoryBarrier2 colorReady{
+      .srcStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+      .srcAccessMask = vk::AccessFlagBits2::eColorAttachmentWrite,
+      .dstStageMask = vk::PipelineStageFlagBits2::eColorAttachmentOutput,
+      .dstAccessMask =
+        vk::AccessFlagBits2::eColorAttachmentRead | vk::AccessFlagBits2::eColorAttachmentWrite};
+    cmd.pipelineBarrier2(vk::DependencyInfo{
+      .dependencyFlags = vk::DependencyFlagBits::eByRegion,
+      .memoryBarrierCount = 1,
+      .pMemoryBarriers = &colorReady});
+    gui->render(cmd, {{0, 0}, extent}, image, view, ImGui::GetDrawData());
     etna::set_state(
       cmd,
-      backbuffer,
+      image,
       vk::PipelineStageFlagBits2::eColorAttachmentOutput,
       {},
       vk::ImageLayout::ePresentSrcKHR,
@@ -368,18 +200,10 @@ void App::drawFrame(float dt)
     etna::flush_barriers(cmd);
     ETNA_READ_BACK_GPU_PROFILING(cmd);
     ETNA_CHECK_VK_RESULT(cmd.end());
-
-    auto renderingDone = commandManager->submit(std::move(cmd), available, std::move(ready));
-    if (!vkWindow->present(renderingDone, view))
-      nextImage.reset();
+    auto done = commands->submit(cmd, available, std::move(ready));
+    needsResize = !swapchain->present(done, view);
   }
-
+  else
+    needsResize = true;
   etna::end_frame();
-
-  if (!nextImage)
-  {
-    const auto requestedResolution = drawable_size(osWindow->native());
-    if (requestedResolution.x != 0 && requestedResolution.y != 0)
-      recreateSwapchain(requestedResolution);
-  }
 }
